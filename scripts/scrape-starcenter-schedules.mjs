@@ -185,6 +185,28 @@ function extractSingleSessionScheduleData(text) {
   return JSON.parse(literal);
 }
 
+function extractActivityData(html) {
+  const boot = /window\.activityV2Boot\s*=\s*\{/.exec(html);
+  if (!boot) {
+    return {
+      activityDetail: extractJsonByMarker(html, "window.ActivityItemManager._activity =", "object"),
+      scheduleRows: extractSingleSessionScheduleData(html),
+    };
+  }
+
+  // The bootstrap is JavaScript. Parse only the two JSON literals, never execute the page.
+  const context = extractBalanced(html, boot.index + boot[0].length - 1);
+  function readField(pattern, type) {
+    const match = pattern.exec(context);
+    if (!match) throw new Error(`Missing activityV2Boot field: ${pattern}`);
+    return extractJsonByMarker(context.slice(match.index), match[0], type);
+  }
+  return {
+    activityDetail: readField(/^\s*activity\s*:/m, "object"),
+    scheduleRows: readField(/^\s*registrationScheduleList\s*:/m, "array"),
+  };
+}
+
 function normalizeName(value) {
   return String(value || "").trim().toLowerCase();
 }
@@ -260,12 +282,10 @@ async function scrapeActivity(activity, opts) {
   const activityUrl = buildActivityUrl(opts.activityBaseUrl, activity.ActivityId);
   const pageHtml = await fetchText(activityUrl);
 
-  const activityDetail = extractJsonByMarker(
-    pageHtml,
-    "window.ActivityItemManager._activity =",
-    "object",
-  );
-  const scheduleRows = extractSingleSessionScheduleData(pageHtml);
+  const { activityDetail, scheduleRows } = extractActivityData(pageHtml);
+  if (activityDetail.ActivityId != null && activityDetail.ActivityId !== activity.ActivityId) {
+    throw new Error("Activity detail does not match the requested activity");
+  }
 
   const sessions = scheduleRows
     .filter((row) => {

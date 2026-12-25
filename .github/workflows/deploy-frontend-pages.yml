@@ -2,67 +2,90 @@ name: Deploy Frontend To GitHub Pages
 
 on:
   push:
-    branches:
-      - web
-  pull_request:
-    branches:
-      - web
-    types:
-      - closed
+    branches: [web]
+  workflow_call:
+    inputs:
+      data_sha:
+        description: "Validated main commit returned by the scrape workflow"
+        required: true
+        type: string
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
+permissions: {}
 
 concurrency:
   group: pages
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/web') ||
+      (github.ref == 'refs/heads/main' && inputs.data_sha != '' &&
+       (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'))
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
     steps:
-      - name: Checkout merged commit
-        uses: actions/checkout@v4
+      - name: Checkout the released frontend
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.event_name == 'push' && github.sha || 'refs/heads/web' }}
+          persist-credentials: false
+          sparse-checkout: frontend
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      # The event SHA of a scheduled run predates its data commit.
+      - name: Checkout main data and validator
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 20
+          ref: ${{ inputs.data_sha || 'refs/heads/main' }}
+          path: snapshot
+          persist-credentials: false
+          sparse-checkout: |
+            data
+            scripts
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
+      - name: Validate and stage only the schedule
+        run: |
+          node snapshot/scripts/validate-schedule.mjs snapshot/data/starcenter-schedules.json
+          mkdir -p data
+          cp snapshot/data/starcenter-schedules.json data/
+
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
         working-directory: frontend
 
       - name: Build frontend
         shell: bash
-        run: |
-          REPO_NAME="${{ github.event.repository.name }}"
-          OWNER_NAME="${{ github.repository_owner }}"
-          if [[ "$REPO_NAME" == "${OWNER_NAME}.github.io" ]]; then
-            BASE_HREF="/"
-          else
-            BASE_HREF="/${REPO_NAME}/"
-          fi
-          npm run build -- --base-href "${BASE_HREF}"
         working-directory: frontend
-
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
+        run: |
+          repo="${GITHUB_REPOSITORY#*/}"
+          base="/$repo/"
+          if [[ "$repo" == "$GITHUB_REPOSITORY_OWNER.github.io" ]]; then base=/; fi
+          npm run build -- --base-href "$base"
+          test -s dist/frontend/browser/index.html
+          cmp ../snapshot/data/starcenter-schedules.json dist/frontend/browser/data/starcenter-schedules.json
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: frontend/dist/frontend/browser
 
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
